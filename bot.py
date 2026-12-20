@@ -8,6 +8,7 @@ ADMIN_IDS         (comma-separated) — REQUIRED: gates /key, sites, proxies
 MSH_LIMIT         max cards per /msh run   (default 2000, 0 = unlimited)
 MSH_CONCURRENCY   parallel checks           (default 10)
 PIN_APPROVED      1 = auto-pin charged cards (default), 0 = off
+PROXY_FAIL_STRIKES  transport fails before proxy banned from run (default 3)
 
 Storage (point these at /data volume for persistence):
 SITES_FILE        default sites.txt
@@ -64,9 +65,13 @@ HELP_TEXT = (
     "• /redeem <key> — unlock checks\n"
     "• /myinfo — checks left & expiry\n\n"
     "🌐 Sites (admin)\n"
-    "• /addsite <url> • /delsite <url|n> • /sites\n\n"
+    "• /addsites — add many: inline, paste lines, or reply to .txt\n"
+    "• /chksites — health check all sites (/chksites del removes dead)\n"
+    "• /sites • /delsite <url|n>\n\n"
     "🕶 Proxies (admin)\n"
-    "• /addpxy <proxy> • /pxy (health check)\n\n"
+    "• /addpxys — add many: inline, paste lines, or reply to .txt\n"
+    "• /chkpxys — health check (/chkpxys del removes dead)\n"
+    "   formats: ip:port | user:pass@ip:port | http(s):// | socks5://\n\n"
     "💳 Checks\n"
     "• /sh cc|mm|yy|cvv [https://site.com]\n"
     "• /msh — reply to a .txt, or send .txt with /msh as caption\n"
@@ -406,6 +411,49 @@ def parse_line(text: str):
 def fmt_dur(sec: float) -> str:
     sec = int(sec)
     return f"{sec//3600:02d}:{(sec%3600)//60:02d}:{sec%60:02d}"
+
+
+async def get_txt_content(msg):
+    """Shared .txt reader: this message's document, or the replied-to document.
+    Returns file text or None (not a .txt / unreadable)."""
+    doc = None
+    if msg.reply_to_message and msg.reply_to_message.document:
+        doc = msg.reply_to_message.document
+    elif msg.document:
+        doc = msg.document
+    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+        return None
+    try:
+        tg_file = await doc.get_file()
+        return (await tg_file.download_as_bytearray()).decode(errors="ignore")
+    except Exception:
+        return None
+
+
+def add_sites_from_text(text: str):
+    """Bulk add sites — accepts newline, comma and space separated."""
+    added = dup = 0
+    for token in re.split(r"[\n,\s]+", text):
+        if not token:
+            continue
+        if SITES.add(token):
+            added += 1
+        else:
+            dup += 1
+    return added, dup
+
+
+def add_proxies_from_text(text: str):
+    """Bulk add proxies — accepts newline, comma and space separated."""
+    added = dup = 0
+    for token in re.split(r"[\n,\s]+", text):
+        if not token:
+            continue
+        if PROXIES.add(token):
+            added += 1
+        else:
+            dup += 1
+    return added, dup
 
 
 # ══════════════════════════════════════════════ core check
@@ -843,15 +891,54 @@ async def cmd_myinfo(update, context):
 # ══════════════════════════════════════════════ site commands (admin)
 
 async def cmd_addsite(update, context):
+    """Single-site legacy command (kept for compatibility)."""
     if not is_admin(update.effective_user.id):
         return await update.message.reply_text("⛔ Admin only.")
     site = normalize_site(" ".join(context.args or []).strip())
     if not site:
-        return await update.message.reply_text(f"Usage: /addsite https://site.com\n(stored in {SITES_FILE})")
+        return await update.message.reply_text("Usage: /addsite https://site.com\nBulk: /addsites")
     if SITES.add(site):
         await update.message.reply_text(f"✅ Site added ({len(SITES)} total):\n{site}")
     else:
         await update.message.reply_text("⚠️ Already in sites.txt.")
+
+
+async def cmd_addsites(update, context):
+    """Bulk add sites — 3 input modes:
+    1) /addsites url1 url2 ...  (space/comma separated)
+    2) bare /addsites → next message processed line by line
+    3) reply to a .txt with /addsites, or upload .txt with caption"""
+    if not is_admin(update.effective_user.id):
+        return await update.message.reply_text("⛔ Admin only.")
+    msg = update.message
+
+    # mode 3: .txt source
+    content = await get_txt_content(msg)
+    if content is not None:
+        added, dup = add_sites_from_text(content)
+        text = f"✅ Added {added} sites ({len(SITES)} total in {SITES_FILE})."
+        if dup:
+            text += f"\n⚠️ {dup} duplicates/invalid skipped."
+        await msg.reply_text(text + f"\n\n/sites to view, /chksites to health-check.")
+        return
+
+    # mode 1: inline args
+    raw = " ".join(context.args or []).strip()
+    if raw:
+        added, dup = add_sites_from_text(raw)
+        text = f"✅ Added {added} sites ({len(SITES)} total in {SITES_FILE})."
+        if dup:
+            text += f"\n⚠️ {dup} duplicates/invalid skipped."
+        await msg.reply_text(text + f"\n\n/sites to view, /chksites to health-check.")
+        return
+
+    # mode 2: prompt for the next message
+    context.user_data["awaiting"] = "sites"
+    await msg.reply_text(
+        "🌐 Send the sites now — *one per line* (comma/space separated also works),\n"
+        "or upload a `.txt` file with them.\n\n"
+        "_(Send any other command to cancel)_",
+        parse_mode="Markdown")
 
 
 async def cmd_delsite(update, context):
@@ -879,7 +966,7 @@ async def cmd_sites(update, context):
         return await update.message.reply_text("⛔ Admin only.")
     items = SITES.all()
     if not items:
-        return await update.message.reply_text(f"No sites. /addsite <url> (stored in {SITES_FILE})")
+        return await update.message.reply_text(f"No sites. /addsites (stored in {SITES_FILE})")
     lines = "\n".join(f"{i+1}. {s}" for i, s in enumerate(items))
     if len(lines) > 4000:
         buf = io.BytesIO(lines.encode())
@@ -888,15 +975,120 @@ async def cmd_sites(update, context):
     await update.message.reply_text(f"🌐 Sites ({len(items)}):\n{lines}")
 
 
+async def check_one_site(site: str):
+    """Health check a site: hit /products.json directly (no proxy)."""
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as c:
+            r = await c.get(site + "/products.json",
+                            headers={"user-agent": UserAgent().random,
+                                     "accept": "application/json"})
+            ms = int((time.monotonic() - t0) * 1000)
+            if r.status_code == 200:
+                try:
+                    n = len(r.json().get("products", []))
+                except Exception:
+                    n = 0
+                if n == 0:
+                    return site, False, "empty products.json", ms
+                return site, True, f"{n} products", ms
+            return site, False, f"HTTP {r.status_code}", None
+    except Exception as e:
+        return site, False, str(e)[:60], None
+
+
+async def cmd_chksites(update, context):
+    """Health-check ALL sites. /chksites del also removes dead ones."""
+    if not is_admin(update.effective_user.id):
+        return await update.message.reply_text("⛔ Admin only.")
+    items = SITES.all()
+    if not items:
+        return await update.message.reply_text(f"No sites. /addsites (stored in {SITES_FILE})")
+
+    remove_dead = bool(context.args and context.args[0].lower() in ("del", "-d", "remove"))
+
+    status = await update.message.reply_text(f"🌐 Checking {len(items)} sites...")
+    sem = asyncio.Semaphore(10)
+    results = []
+
+    async def worker(s):
+        async with sem:
+            results.append(await check_one_site(s))
+
+    await asyncio.gather(*[worker(s) for s in items])
+    results.sort(key=lambda x: (not x[1], x[3] or 9999))
+
+    alive = sum(1 for r in results if r[1])
+    lines = [f"🌐 Site health: {alive}/{len(results)} alive" +
+             ("  🗑 del mode ON" if remove_dead else "") + "\n"]
+    for site, ok, info, ms in results:
+        lines.append(f"{'✅' if ok else '❌'} {urlparse(site).netloc} — {info}"
+                     + (f" ({ms}ms)" if ms else ""))
+
+    removed = 0
+    if remove_dead:
+        for site, ok, _info, _ms in results:
+            if not ok:
+                SITES.remove(site)
+                removed += 1
+
+    text = "\n".join(lines)
+    if removed:
+        text += f"\n\n🗑 Removed {removed} dead sites ({len(SITES)} remaining)."
+
+    if len(text) > 4000:
+        buf = io.BytesIO(text.encode())
+        buf.name = "site_report.txt"
+        return await update.message.reply_document(buf, caption=f"🌐 {alive}/{len(results)} alive")
+    await edit_safely(status, text)
+
+
 # ══════════════════════════════════════════════ proxy commands (admin)
 
+async def cmd_addpxys(update, context):
+    """Bulk add proxies — 3 input modes (same as /addsites)."""
+    if not is_admin(update.effective_user.id):
+        return await update.message.reply_text("⛔ Admin only.")
+    msg = update.message
+
+    # mode 3: .txt source
+    content = await get_txt_content(msg)
+    if content is not None:
+        added, dup = add_proxies_from_text(content)
+        text = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
+        if dup:
+            text += f"\n⚠️ {dup} duplicates/invalid skipped."
+        await msg.reply_text(text + f"\n\n/chkpxys to health-check.")
+        return
+
+    # mode 1: inline args
+    raw = " ".join(context.args or []).strip()
+    if raw:
+        added, dup = add_proxies_from_text(raw)
+        text = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
+        if dup:
+            text += f"\n⚠️ {dup} duplicates/invalid skipped."
+        await msg.reply_text(text + f"\n\n/chkpxys to health-check.")
+        return
+
+    # mode 2: prompt for the next message
+    context.user_data["awaiting"] = "proxies"
+    await msg.reply_text(
+        "🕶 Send the proxies now — *one per line* (comma/space separated also works),\n"
+        "or upload a `.txt` file with them.\n\n"
+        "Formats: `ip:port` | `user:pass@ip:port` | `http(s)://…` | `socks5://…`\n"
+        "_(Send any other command to cancel)_",
+        parse_mode="Markdown")
+
+
 async def cmd_addpxy(update, context):
+    """Single-proxy legacy command (kept as alias; supports multi too)."""
     if not is_admin(update.effective_user.id):
         return await update.message.reply_text("⛔ Admin only.")
     raw = " ".join(context.args or []).strip()
     if not raw:
         return await update.message.reply_text(
-            f"Usage: /addpxy ip:port | user:pass@ip:port | http(s)://...\n(stored in {PROXIES_FILE})")
+            "Usage: /addpxy ip:port | user:pass@ip:port\nBulk: /addpxys")
     added = dup = 0
     for token in re.split(r"[,\s]+", raw):
         if not token:
@@ -905,10 +1097,10 @@ async def cmd_addpxy(update, context):
             added += 1
         else:
             dup += 1
-    msg = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
+    text = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
     if dup:
-        msg += f"\n⚠️ {dup} duplicates skipped."
-    await update.message.reply_text(msg)
+        text += f"\n⚠️ {dup} duplicates skipped."
+    await update.message.reply_text(text)
 
 
 async def check_one_proxy(proxy: str):
@@ -922,13 +1114,18 @@ async def check_one_proxy(proxy: str):
         return proxy, False, str(e)[:60], None
 
 
-async def cmd_pxy(update, context):
+async def cmd_chkpxys(update, context):
+    """Health-check ALL proxies. /chkpxys del also removes dead ones.
+    (/pxy is an alias.)"""
     if not is_admin(update.effective_user.id):
         return await update.message.reply_text("⛔ Admin only.")
     items = PROXIES.all()
     if not items:
-        return await update.message.reply_text(f"No proxies. /addpxy (stored in {PROXIES_FILE})")
-    status = await update.message.reply_text("🕶 Checking proxies...")
+        return await update.message.reply_text(f"No proxies. /addpxys (stored in {PROXIES_FILE})")
+
+    remove_dead = bool(context.args and context.args[0].lower() in ("del", "-d", "remove"))
+
+    status = await update.message.reply_text(f"🕶 Checking {len(items)} proxies...")
     sem = asyncio.Semaphore(10)
     results = []
 
@@ -938,12 +1135,25 @@ async def cmd_pxy(update, context):
 
     await asyncio.gather(*[worker(p) for p in items])
     results.sort(key=lambda x: (not x[1], x[3] or 9999))
+
     alive = sum(1 for r in results if r[1])
-    lines = [f"🕶 {alive}/{len(results)} alive\n"]
+    lines = [f"🕶 Proxy health: {alive}/{len(results)} alive" +
+             ("  🗑 del mode ON" if remove_dead else "") + "\n"]
     for proxy, ok, info, ms in results:
         tag = urlparse(proxy).netloc or proxy
         lines.append(f"{'✅' if ok else '❌'} {tag} — {info}" + (f" ({ms}ms)" if ms else ""))
+
+    removed = 0
+    if remove_dead:
+        for proxy, ok, _info, _ms in results:
+            if not ok:
+                PROXIES.remove(proxy)
+                removed += 1
+
     text = "\n".join(lines)
+    if removed:
+        text += f"\n\n🗑 Removed {removed} dead proxies ({len(PROXIES)} remaining)."
+
     if len(text) > 4000:
         buf = io.BytesIO(text.encode())
         buf.name = "proxy_report.txt"
@@ -993,7 +1203,7 @@ async def cmd_sh(update, context):
     cc, mon, year, cvv, site = parsed
     site = site or pick_site()
     if not site:
-        return await update.message.reply_text(f"⚠️ No site set. /addsite first. (sites: {SITES_FILE})")
+        return await update.message.reply_text(f"⚠️ No site set. /addsites first. (sites: {SITES_FILE})")
     await do_single_check(update.message, cc, mon, year, cvv, site, context)
 
 
@@ -1006,23 +1216,11 @@ async def cmd_msh(update, context):
     msg = update.message
     run_uid = update.effective_user.id
 
-    # find the .txt: replied-to message, or this message's document (caption /msh)
-    doc = None
-    if msg.reply_to_message and msg.reply_to_message.document:
-        doc = msg.reply_to_message.document
-    elif msg.document:
-        doc = msg.document
-
-    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+    content = await get_txt_content(msg)
+    if content is None:
         return await msg.reply_text(
             "Usage: /msh — reply to a .txt, or send the .txt with /msh as caption.\n"
             "Line: cc|mm|yy|cvv or cc|mm|yy|cvv|https://site.com")
-
-    tg_file = await doc.get_file()
-    try:
-        content = (await tg_file.download_as_bytearray()).decode(errors="ignore")
-    except Exception as e:
-        return await msg.reply_text(f"❌ Could not read file: {e}")
 
     cards = [p for p in (parse_line(l) for l in content.splitlines() if l.strip()) if p]
     if not cards:
@@ -1041,7 +1239,7 @@ async def cmd_msh(update, context):
             f"Redeem a bigger key or trim your list. (/myinfo)")
 
     if not len(SITES) and any(c[4] is None for c in cards):
-        return await msg.reply_text("⚠️ Lines with no site and no default site set. /addsite first.")
+        return await msg.reply_text("⚠️ Lines with no site and no default site set. /addsites first.")
 
     chat_id = msg.chat_id
     total = len(cards)
@@ -1218,23 +1416,84 @@ async def cmd_stats(update, context):
 
 
 async def handle_plain_text(update, context):
-    """Plain card text → single check (plan-gated)."""
+    """Routes: (1) pending bulk-add input, then (2) plain card text."""
+    msg = update.message
+    if not msg or not msg.text:
+        return
+
+    # ---- (1) awaiting bulk-add from /addsites or /addpxys ----
+    awaiting = context.user_data.get("awaiting")
+    if awaiting:
+        context.user_data["awaiting"] = None
+        if awaiting == "sites":
+            added, dup = add_sites_from_text(msg.text)
+            text = f"✅ Added {added} sites ({len(SITES)} total in {SITES_FILE})."
+            if dup:
+                text += f"\n⚠️ {dup} duplicates/invalid skipped."
+            await msg.reply_text(text + f"\n\n/sites to view, /chksites to health-check.")
+        else:
+            added, dup = add_proxies_from_text(msg.text)
+            text = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
+            if dup:
+                text += f"\n⚠️ {dup} duplicates/invalid skipped."
+            await msg.reply_text(text + "\n\n/chkpxys to health-check.")
+        return
+
+    # ---- (2) plain card text → single check (plan-gated) ----
     if access_error(update.effective_user.id):
         return
-    parsed = parse_line(update.message.text)
+    parsed = parse_line(msg.text)
     if not parsed:
         return
     if context.user_data.get("busy"):
-        return await update.message.reply_text("⏳ Busy — wait for current check.")
+        return await msg.reply_text("⏳ Busy — wait for current check.")
     context.user_data["busy"] = True
     try:
         cc, mon, year, cvv, site = parsed
         site = site or pick_site()
         if not site:
-            return await update.message.reply_text("⚠️ No site set. /addsite first.")
-        await do_single_check(update.message, cc, mon, year, cvv, site, context)
+            return await msg.reply_text("⚠️ No site set. /addsites first.")
+        await do_single_check(msg, cc, mon, year, cvv, site, context)
     finally:
         context.user_data["busy"] = False
+
+
+async def handle_document(update, context):
+    """Documents without a command caption:
+    (1) answer a pending /addsites or /addpxys prompt,
+    (2) otherwise hint at proper usage."""
+    msg = update.message
+    if not msg or not msg.document:
+        return
+
+    awaiting = context.user_data.get("awaiting")
+    content = await get_txt_content(msg)
+
+    if awaiting and content is not None:
+        context.user_data["awaiting"] = None
+        if awaiting == "sites":
+            added, dup = add_sites_from_text(content)
+            text = f"✅ Added {added} sites ({len(SITES)} total in {SITES_FILE})."
+            if dup:
+                text += f"\n⚠️ {dup} duplicates/invalid skipped."
+            await msg.reply_text(text + f"\n\n/sites to view, /chksites to health-check.")
+        else:
+            added, dup = add_proxies_from_text(content)
+            text = f"✅ Added {added} proxies ({len(PROXIES)} total in {PROXIES_FILE})."
+            if dup:
+                text += f"\n⚠️ {dup} duplicates/invalid skipped."
+            await msg.reply_text(text + "\n\n/chkpxys to health-check.")
+        return
+
+    if not (msg.document.file_name or "").lower().endswith(".txt"):
+        await msg.reply_text("⚠️ Send a .txt file.")
+        return
+    # .txt with no caption and no pending state — guide the user
+    await msg.reply_text(
+        "ℹ️ To use this file:\n"
+        "• re-upload it with caption `/msh` for cards\n"
+        "• re-upload with caption `/addsites` or `/addpxys`\n"
+        "• or reply to it with one of those commands")
 
 
 # ══════════════════════════════════════════════ main
@@ -1252,9 +1511,13 @@ def main():
         # keys / access
         ("key", cmd_key), ("keys", cmd_keys), ("delkey", cmd_delkey),
         ("redeem", cmd_redeem), ("myinfo", cmd_myinfo),
-        # sites & proxies (admin)
-        ("addsite", cmd_addsite), ("delsite", cmd_delsite), ("sites", cmd_sites),
-        ("addpxy", cmd_addpxy), ("pxy", cmd_pxy),
+        # sites (admin)
+        ("addsites", cmd_addsites), ("addsite", cmd_addsite),
+        ("delsite", cmd_delsite), ("sites", cmd_sites),
+        ("chksites", cmd_chksites),
+        # proxies (admin)
+        ("addpxys", cmd_addpxys), ("addpxy", cmd_addpxy),
+        ("chkpxys", cmd_chkpxys), ("pxy", cmd_chkpxys),        # aliases
         # checks
         ("sh", cmd_sh), ("msh", cmd_msh),
         # misc
@@ -1263,6 +1526,7 @@ def main():
         app.add_handler(CommandHandler(name, fn))
 
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_plain_text))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     print("Bot running (long polling)...")
     app.run_polling(allowed_updates=["message"])
 
